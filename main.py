@@ -16,104 +16,106 @@ from flask import Flask
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 9191873693
-
 PAYMENT_DETAILS = os.getenv(
     "PAYMENT_DETAILS",
-    "التحويل إلى حساب الراجحي باسم: أمين بخش\n"
-    "للحصول على بيانات التحويل تواصل مع الإدارة."
+    "التحويل إلى حساب الراجحي باسم أمين بخش"
 )
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN غير موجود في إعدادات Render")
+    raise RuntimeError("BOT_TOKEN غير موجود في Environment Variables")
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
 
-DB = "rides.db"
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+DB_NAME = "rides.db"
 states = {}
 
 # =========================
 # قاعدة البيانات
 # =========================
 
-def db():
-    conn = sqlite3.connect(DB)
+def db_connect():
+    conn = sqlite3.connect(DB_NAME, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def setup_db():
-    with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS drivers (
-                user_id INTEGER PRIMARY KEY,
-                name TEXT,
-                phone TEXT,
-                trial_until TEXT,
-                paid_until TEXT
-            )
-        """)
+    conn = db_connect()
+    cur = conn.cursor()
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS pending (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                plan_months INTEGER,
-                amount INTEGER,
-                status TEXT DEFAULT 'pending'
-            )
-        """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS drivers (
+            user_id INTEGER PRIMARY KEY,
+            name TEXT,
+            phone TEXT,
+            trial_until TEXT,
+            paid_until TEXT
+        )
+    """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS groups (
-                chat_id INTEGER PRIMARY KEY,
-                title TEXT
-            )
-        """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS pending (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            plan_months INTEGER,
+            amount INTEGER,
+            status TEXT DEFAULT 'pending'
+        )
+    """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS groups (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT
+        )
+    """)
 
-def now():
-    return datetime.now()
-
-
-def date_value(value):
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def active_driver(user_id):
-    with db() as conn:
-        driver = conn.execute(
-            "SELECT * FROM drivers WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
-    if not driver:
-        return False
-
-    trial = date_value(driver["trial_until"])
-    paid = date_value(driver["paid_until"])
-
-    return bool(
-        (trial and trial > now()) or
-        (paid and paid > now())
-    )
+    conn.commit()
+    conn.close()
 
 
 def save_group(chat):
     if chat.type not in ("group", "supergroup"):
         return
 
-    with db() as conn:
-        conn.execute("""
-            INSERT OR REPLACE INTO groups (chat_id, title)
-            VALUES (?, ?)
-        """, (chat.id, chat.title or "قروب مشاوير مكة"))
+    conn = db_connect()
+    conn.execute(
+        "INSERT OR REPLACE INTO groups (chat_id, title) VALUES (?, ?)",
+        (chat.id, chat.title or "قروب مشاوير")
+    )
+    conn.commit()
+    conn.close()
+
+
+def active_driver(user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT * FROM drivers WHERE user_id=?",
+        (user_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        return False
+
+    now = datetime.now()
+
+    for field in ("trial_until", "paid_until"):
+        value = row[field]
+        if value:
+            try:
+                if datetime.fromisoformat(value) > now:
+                    return True
+            except ValueError:
+                pass
+
+    return False
 
 
 # =========================
@@ -121,114 +123,761 @@ def save_group(chat):
 # =========================
 
 def main_menu():
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True
+    markup = types.InlineKeyboardMarkup(row_width=1)
+
+    markup.add(
+        types.InlineKeyboardButton(
+            "🚗 التسجيل كسائق",
+            callback_data="register_driver"
+        ),
+        types.InlineKeyboardButton(
+            "📍 طلب مشوار",
+            callback_data="request_ride"
+        ),
+        types.InlineKeyboardButton(
+            "💳 أسعار الاشتراك",
+            callback_data="plans"
+        ),
+        types.InlineKeyboardButton(
+            "📋 حالة اشتراكي",
+            callback_data="my_status"
+        )
     )
-    markup.row("🚗 التسجيل كسائق")
-    markup.row("📍 طلب مشوار")
-    markup.row("💰 أسعار الاشتراك", "📋 حالة اشتراكي")
+
     return markup
 
 
 def plans_menu():
-    markup = types.InlineKeyboardMarkup()
+    markup = types.InlineKeyboardMarkup(row_width=1)
 
-    markup.add(types.InlineKeyboardButton(
-        "شهر - 30 ريال",
-        callback_data="plan_1"
-    ))
-
-    markup.add(types.InlineKeyboardButton(
-        "شهران - 80 ريال",
-        callback_data="plan_2"
-    ))
-
-    markup.add(types.InlineKeyboardButton(
-        "3 أشهر - 150 ريال",
-        callback_data="plan_3"
-    ))
+    markup.add(
+        types.InlineKeyboardButton(
+            "شهر واحد - 30 ريال",
+            callback_data="plan_1"
+        ),
+        types.InlineKeyboardButton(
+            "شهرين - 80 ريال",
+            callback_data="plan_2"
+        ),
+        types.InlineKeyboardButton(
+            "3 أشهر - 150 ريال",
+            callback_data="plan_3"
+        )
+    )
 
     return markup
 
 
+def phone_button():
+    markup = types.ReplyKeyboardMarkup(
+        resize_keyboard=True,
+        one_time_keyboard=True
+    )
+    markup.add(
+        types.KeyboardButton(
+            "📱 مشاركة رقم الجوال",
+            request_contact=True
+        )
+    )
+    return markup
+
+
 # =========================
-# بدء البوت
+# تشغيل البوت
 # =========================
 
 @bot.message_handler(commands=["start"])
 def start(message):
+    if message.chat.type != "private":
+        return
+
     states.pop(message.from_user.id, None)
 
     bot.send_message(
         message.chat.id,
         "أهلًا بك في بوت مشاوير مكة 🚗\n\n"
-        "اختر الخدمة التي تريدها:",
+        "اختر الخدمة المطلوبة:",
         reply_markup=main_menu()
     )
 
 
 # =========================
-# مراقبة القروبات
+# تسجيل القروب يدويًا
+# =========================
+
+@bot.message_handler(commands=["setgroup"])
+def set_group_command(message):
+    if message.chat.type not in ("group", "supergroup"):
+        bot.reply_to(
+            message,
+            "استخدم هذا الأمر داخل قروب المشاوير."
+        )
+        return
+
+    save_group(message.chat)
+
+    bot.reply_to(
+        message,
+        "✅ تم تسجيل هذا القروب بنجاح.\n"
+        "ستصل إليه طلبات المشاوير بإذن الله."
+    )
+
+    logging.info(
+        "تم تسجيل القروب: %s - %s",
+        message.chat.id,
+        message.chat.title
+    )
+
+
+@bot.message_handler(commands=["groups"])
+def show_groups(message):
+    if message.chat.type != "private":
+        return
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT * FROM groups"
+    ).fetchall()
+    conn.close()
+
+    if not rows:
+        bot.send_message(
+            message.chat.id,
+            "لا توجد قروبات مسجلة حتى الآن."
+        )
+        return
+
+    result = "📋 القروبات المسجلة:\n\n"
+
+    for row in rows:
+        result += (
+            f"الاسم: {row['title']}\n"
+            f"الرقم: {row['chat_id']}\n\n"
+        )
+
+    bot.send_message(message.chat.id, result)
+
+
+# =========================
+# أزرار القائمة
+# =========================
+
+@bot.callback_query_handler(func=lambda call: True)
+def callbacks(call):
+    user_id = call.from_user.id
+    data = call.data
+
+    if data == "register_driver":
+        states[user_id] = {"step": "driver_name"}
+
+        bot.send_message(
+            user_id,
+            "اكتب اسمك:",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+
+    elif data == "request_ride":
+        states[user_id] = {"step": "pickup"}
+
+        bot.send_message(
+            user_id,
+            "📍 اكتب موقع الانطلاق:"
+        )
+
+    elif data == "plans":
+        bot.send_message(
+            user_id,
+            "💳 أسعار الاشتراك:\n\n"
+            "🆓 تجربة مجانية للسائقين 5 أيام\n"
+            "شهر واحد: 30 ريال\n"
+            "شهران: 80 ريال\n"
+            "3 أشهر: 150 ريال\n\n"
+            "اختر الاشتراك:",
+            reply_markup=plans_menu()
+        )
+
+    elif data == "my_status":
+        conn = db_connect()
+        row = conn.execute(
+            "SELECT * FROM drivers WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        conn.close()
+
+        if not row:
+            bot.send_message(
+                user_id,
+                "لم تسجل كسائق حتى الآن."
+            )
+        else:
+            trial = row["trial_until"] or "غير متوفر"
+            paid = row["paid_until"] or "غير متوفر"
+
+            bot.send_message(
+                user_id,
+                "📋 حالة اشتراكك:\n\n"
+                f"الاسم: {row['name']}\n"
+                f"نهاية التجربة: {trial}\n"
+                f"نهاية الاشتراك: {paid}\n"
+            )
+
+    elif data.startswith("plan_"):
+        months = int(data.split("_")[1])
+
+        amounts = {
+            1: 30,
+            2: 80,
+            3: 150
+        }
+
+        amount = amounts[months]
+
+        conn = db_connect()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            INSERT INTO pending (user_id, plan_months, amount)
+            VALUES (?, ?, ?)
+            """,
+            (user_id, months, amount)
+        )
+
+        request_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+
+        states[user_id] = {
+            "step": "receipt",
+            "request_id": request_id
+        }
+
+        bot.send_message(
+            user_id,
+            f"💳 قيمة الاشتراك: {amount} ريال\n\n"
+            f"{PAYMENT_DETAILS}\n\n"
+            "بعد التحويل أرسل صورة الإيصال هنا."
+        )
+
+    elif data.startswith("approve_") or data.startswith("reject_"):
+        if user_id != ADMIN_ID:
+            bot.answer_callback_query(
+                call.id,
+                "هذا الخيار للإدارة فقط."
+            )
+            return
+
+        action, request_id = data.split("_")
+        request_id = int(request_id)
+
+        conn = db_connect()
+        cur = conn.cursor()
+
+        request = cur.execute(
+            "SELECT * FROM pending WHERE id=?",
+            (request_id,)
+        ).fetchone()
+
+        if not request or request["status"] != "pending":
+            conn.close()
+            bot.answer_callback_query(
+                call.id,
+                "تمت معالجة هذا الطلب سابقًا."
+            )
+            return
+
+        if action == "approve":
+            months = request["plan_months"]
+            driver_id = request["user_id"]
+
+            driver = cur.execute(
+                "SELECT * FROM drivers WHERE user_id=?",
+                (driver_id,)
+            ).fetchone()
+
+            now = datetime.now()
+            start_date = now
+
+            if driver and driver["paid_until"]:
+                try:
+                    old_date = datetime.fromisoformat(
+                        driver["paid_until"]
+                    )
+                    if old_date > now:
+                        start_date = old_date
+                except ValueError:
+                    pass
+
+            new_date = start_date + timedelta(days=30 * months)
+
+            cur.execute(
+                """
+                UPDATE drivers
+                SET paid_until=?
+                WHERE user_id=?
+                """,
+                (new_date.isoformat(), driver_id)
+            )
+
+            cur.execute(
+                "UPDATE pending SET status='approved' WHERE id=?",
+                (request_id,)
+            )
+
+            conn.commit()
+            conn.close()
+
+            bot.send_message(
+                driver_id,
+                "✅ تمت الموافقة على إيصالك وتفعيل اشتراكك.\n"
+                f"ينتهي الاشتراك بتاريخ: {new_date.strftime('%Y-%m-%d')}"
+            )
+
+            bot.answer_callback_query(call.id, "تمت الموافقة")
+            bot.edit_message_reply_markup(
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=None
+            )
+
+        else:
+            cur.execute(
+                "UPDATE pending SET status='rejected' WHERE id=?",
+                (request_id,)
+            )
+            conn.commit()
+            conn.close()
+
+            bot.send_message(
+                request["user_id"],
+                "❌ لم تتم الموافقة على الإيصال.\n"
+                "يرجى التواصل مع الإدارة."
+            )
+
+            bot.answer_callback_query(call.id, "تم الرفض")
+            bot.edit_message_reply_markup(
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=None
+            )
+
+    bot.answer_callback_query(call.id)
+
+
+# =========================
+# استقبال النصوص
+# =========================
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: m.chat.type == "private"
+)
+def handle_text(message):
+    user_id = message.from_user.id
+    text_value = message.text.strip()
+
+    if text_value.startswith("/"):
+        return
+
+    state = states.get(user_id)
+
+    if not state:
+        return
+
+    step = state.get("step")
+
+    if step == "driver_name":
+        state["name"] = text_value
+        state["step"] = "driver_phone"
+
+        bot.send_message(
+            user_id,
+            "أرسل رقم جوالك بالضغط على زر مشاركة رقم الجوال:",
+            reply_markup=phone_button()
+        )
+
+    elif step == "pickup":
+        state["pickup"] = text_value
+        state["step"] = "destination"
+
+        bot.send_message(
+            user_id,
+            "📍 اكتب الوجهة المطلوبة:"
+        )
+
+    elif step == "destination":
+        state["destination"] = text_value
+        state["step"] = "ride_phone"
+
+        bot.send_message(
+            user_id,
+            "أرسل رقم جوالك للتواصل معك:",
+            reply_markup=phone_button()
+        )
+
+
+# =========================
+# استقبال رقم الجوال
+# =========================
+
+@bot.message_handler(content_types=["contact"])
+def handle_contact(message):
+    if message.chat.type != "private":
+        return
+
+    user_id = message.from_user.id
+    state = states.get(user_id)
+
+    if not state:
+        return
+
+    contact = message.contact
+
+    if contact.user_id and contact.user_id != user_id:
+        bot.send_message(
+            user_id,
+            "فضلاً شارك رقم جوالك أنت."
+        )
+        return
+
+    phone = contact.phone_number
+
+    if state.get("step") == "driver_phone":
+        name = state.get("name", message.from_user.first_name)
+
+        trial_until = (
+            datetime.now() + timedelta(days=5)
+        ).isoformat()
+
+        conn = db_connect()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO drivers
+            (user_id, name, phone, trial_until, paid_until)
+            VALUES (
+                ?, ?, ?,
+                ?,
+                COALESCE(
+                    (SELECT paid_until FROM drivers WHERE user_id=?),
+                    ''
+                )
+            )
+            """,
+            (user_id, name, phone, trial_until, user_id)
+        )
+        conn.commit()
+        conn.close()
+
+        states.pop(user_id, None)
+
+        bot.send_message(
+            user_id,
+            "✅ تم تسجيلك كسائق بنجاح!\n"
+            "🎉 لديك تجربة مجانية لمدة 5 أيام.",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                "👤 تسجيل سائق جديد:\n\n"
+                f"الاسم: {name}\n"
+                f"الجوال: {phone}\n"
+                f"رقم المستخدم: {user_id}"
+            )
+        except Exception:
+            logging.exception("تعذر إرسال إشعار تسجيل السائق")
+
+        bot.send_message(
+            user_id,
+            "القائمة الرئيسية:",
+            reply_markup=main_menu()
+        )
+
+    elif state.get("step") == "ride_phone":
+        pickup = state.get("pickup", "")
+        destination = state.get("destination", "")
+
+        finish_ride(
+            message,
+            pickup,
+            destination,
+            phone
+        )
+
+        states.pop(user_id, None)
+
+        bot.send_message(
+            user_id,
+            "القائمة الرئيسية:",
+            reply_markup=main_menu()
+        )
+
+
+# =========================
+# إرسال طلب المشوار
+# =========================
+
+def finish_ride(message, pickup, destination, phone):
+    user_id = message.from_user.id
+
+    passenger_name = (
+        message.from_user.first_name or "راكب"
+    )
+
+    ride_text = (
+        "🚗 طلب مشوار جديد - مشاوير مكة\n\n"
+        f"📍 الانطلاق: {pickup}\n"
+        f"🏁 الوجهة: {destination}\n"
+        f"📱 رقم التواصل: {phone}\n"
+        f"👤 صاحب الطلب: {passenger_name}\n"
+    )
+
+    conn = db_connect()
+
+    groups = conn.execute(
+        "SELECT chat_id, title FROM groups"
+    ).fetchall()
+
+    drivers = conn.execute(
+        "SELECT user_id FROM drivers"
+    ).fetchall()
+
+    conn.close()
+
+    group_sent = 0
+    group_failed = 0
+    driver_sent = 0
+    driver_failed = 0
+
+    # إرسال الطلب إلى القروبات المسجلة
+    for group in groups:
+        try:
+            bot.send_message(
+                group["chat_id"],
+                ride_text
+            )
+            group_sent += 1
+
+            logging.info(
+                "نجح إرسال الطلب إلى القروب %s",
+                group["chat_id"]
+            )
+
+        except Exception as error:
+            group_failed += 1
+
+            logging.exception(
+                "فشل إرسال الطلب إلى القروب %s: %s",
+                group["chat_id"],
+                error
+            )
+
+    # إرسال الطلب للسائقين النشطين
+    for driver in drivers:
+        driver_id = driver["user_id"]
+
+        if driver_id == user_id:
+            continue
+
+        if not active_driver(driver_id):
+            continue
+
+        try:
+            bot.send_message(
+                driver_id,
+                ride_text
+            )
+            driver_sent += 1
+
+        except Exception:
+            driver_failed += 1
+            logging.exception(
+                "فشل إرسال الطلب للسائق %s",
+                driver_id
+            )
+
+    total_sent = group_sent + driver_sent
+
+    if total_sent > 0:
+        bot.send_message(
+            user_id,
+            "✅ تم استلام طلبك وإرساله.\n"
+            "سيتم التواصل معك من أحد السائقين."
+        )
+    else:
+        bot.send_message(
+            user_id,
+            "⚠️ تم استلام طلبك، لكن تعذر إرساله حاليًا.\n"
+            "يرجى المحاولة لاحقًا أو التواصل مع الإدارة."
+        )
+
+    # تقرير للإدارة
+    try:
+        bot.send_message(
+            ADMIN_ID,
+            "📊 تقرير طلب مشوار جديد:\n\n"
+            f"الراكب: {passenger_name}\n"
+            f"رقم المستخدم: {user_id}\n"
+            f"الانطلاق: {pickup}\n"
+            f"الوجهة: {destination}\n\n"
+            f"القروبات المسجلة: {len(groups)}\n"
+            f"تم الإرسال للقروبات: {group_sent}\n"
+            f"فشل الإرسال للقروبات: {group_failed}\n\n"
+            f"تم الإرسال للسائقين: {driver_sent}\n"
+            f"فشل الإرسال للسائقين: {driver_failed}"
+        )
+    except Exception:
+        logging.exception("تعذر إرسال تقرير الطلب للإدارة")
+
+
+# =========================
+# استقبال صورة الإيصال
+# =========================
+
+@bot.message_handler(
+    content_types=["photo"],
+    func=lambda m: m.chat.type == "private"
+)
+def handle_receipt(message):
+    user_id = message.from_user.id
+    state = states.get(user_id)
+
+    if not state or state.get("step") != "receipt":
+        return
+
+    request_id = state.get("request_id")
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+
+    markup.add(
+        types.InlineKeyboardButton(
+            "✅ موافقة",
+            callback_data=f"approve_{request_id}"
+        ),
+        types.InlineKeyboardButton(
+            "❌ رفض",
+            callback_data=f"reject_{request_id}"
+        )
+    )
+
+    try:
+        bot.send_photo(
+            ADMIN_ID,
+            message.photo[-1].file_id,
+            caption=(
+                "💳 إيصال اشتراك جديد\n\n"
+                f"رقم المستخدم: {user_id}\n"
+                f"رقم الطلب: {request_id}"
+            ),
+            reply_markup=markup
+        )
+
+        bot.send_message(
+            user_id,
+            "✅ تم استلام الإيصال وإرساله للإدارة.\n"
+            "انتظر مراجعة الطلب."
+        )
+
+        states.pop(user_id, None)
+
+    except Exception:
+        logging.exception("تعذر إرسال الإيصال للإدارة")
+
+        bot.send_message(
+            user_id,
+            "⚠️ حدث خطأ أثناء إرسال الإيصال.\n"
+            "حاول مرة أخرى."
+        )
+
+
+# =========================
+# مراقبة القروب والرسائل
 # =========================
 
 @bot.message_handler(
     content_types=[
-        "text", "photo", "audio", "document",
-        "sticker", "video", "video_note",
-        "voice", "location", "contact",
-        "venue", "animation", "poll", "dice",
-        "new_chat_members"
+        "text",
+        "photo",
+        "video",
+        "document",
+        "audio",
+        "voice",
+        "sticker",
+        "location",
+        "contact",
+        "new_chat_members",
+        "left_chat_member"
     ],
     func=lambda m: m.chat.type in ("group", "supergroup")
 )
 def monitor_group(message):
-
     save_group(message.chat)
 
-    # إشعار الإدارة عند دخول أعضاء جدد
+    if message.from_user and message.from_user.id == bot.get_me().id:
+        return
+
     if message.new_chat_members:
         for member in message.new_chat_members:
-            if member.is_bot:
-                continue
-
             try:
                 bot.send_message(
                     ADMIN_ID,
-                    "👤 عضو جديد دخل القروب\n\n"
+                    "👋 عضو جديد انضم إلى قروب المشاوير:\n\n"
                     f"الاسم: {member.first_name}\n"
-                    f"المعرف: @{member.username or 'غير موجود'}\n"
-                    f"ID: {member.id}\n"
+                    f"المستخدم: {member.id}\n"
                     f"القروب: {message.chat.title}"
                 )
             except Exception:
-                logging.exception("تعذر إشعار الإدارة")
+                logging.exception("تعذر إشعار الإدارة بعضو جديد")
 
-        return
-
-    sender = message.from_user
-
-    if not sender or sender.is_bot:
-        return
-
-    username = (
-        f"@{sender.username}"
-        if sender.username else "لا يوجد"
-    )
-
-    content = message.text or message.caption or "رسالة أو مرفق"
+    if message.left_chat_member:
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                "🚪 غادر عضو قروب المشاوير:\n"
+                f"الاسم: {message.left_chat_member.first_name}\n"
+                f"القروب: {message.chat.title}"
+            )
+        except Exception:
+            logging.exception("تعذر إشعار الإدارة بمغادرة عضو")
 
     try:
-        bot.send_message(
-            ADMIN_ID,
-            "📩 رسالة جديدة في قروب مشاوير مكة\n\n"
-            f"القروب: {message.chat.title}\n"
-            f"الاسم: {sender.first_name}\n"
-            f"المعرف: {username}\n"
-            f"رقم العضو: {sender.id}\n\n"
-            f"الرسالة:\n{content}"
+        sender = (
+            message.from_user.first_name
+            if message.from_user
+            else "عضو"
         )
 
-        # نسخ الصور والملفات والمقاطع للإدارة
+        header = (
+            "📩 رسالة جديدة من قروب مشاوير مكة\n\n"
+            f"القروب: {message.chat.title}\n"
+            f"المرسل: {sender}\n"
+            f"رقم المستخدم: "
+            f"{message.from_user.id if message.from_user else 'غير معروف'}"
+        )
+
+        if message.text:
+            bot.send_message(
+                ADMIN_ID,
+                header + "\n\n" + message.text
+            )
+
+        elif message.caption:
+            bot.send_message(
+                ADMIN_ID,
+                header + "\n\n" + message.caption
+            )
+
+        else:
+            bot.send_message(
+                ADMIN_ID,
+                header
+            )
+
+        # نسخ الوسائط إلى الإدارة
         if message.content_type != "text":
             bot.copy_message(
                 ADMIN_ID,
@@ -241,559 +890,36 @@ def monitor_group(message):
 
 
 # =========================
-# تسجيل السائق
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "🚗 التسجيل كسائق"
-)
-def register_driver(message):
-
-    user_id = message.from_user.id
-
-    with db() as conn:
-        driver = conn.execute(
-            "SELECT * FROM drivers WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
-    if driver:
-        bot.send_message(
-            message.chat.id,
-            "أنت مسجل كسائق بالفعل ✅",
-            reply_markup=main_menu()
-        )
-        return
-
-    states[user_id] = "driver_phone"
-
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True,
-        one_time_keyboard=True
-    )
-
-    markup.add(types.KeyboardButton(
-        "📱 مشاركة رقم الجوال",
-        request_contact=True
-    ))
-
-    bot.send_message(
-        message.chat.id,
-        "لإكمال تسجيلك كسائق، شارك رقم جوالك:",
-        reply_markup=markup
-    )
-
-
-@bot.message_handler(content_types=["contact"])
-def receive_contact(message):
-
-    user_id = message.from_user.id
-
-    if not message.contact:
-        return
-
-    if message.contact.user_id != user_id:
-        bot.send_message(
-            message.chat.id,
-            "فضلاً شارك رقم جوالك أنت."
-        )
-        return
-
-    phone = message.contact.phone_number
-
-    if states.get(user_id) == "driver_phone":
-
-        trial_until = now() + timedelta(days=5)
-
-        with db() as conn:
-            conn.execute("""
-                INSERT OR REPLACE INTO drivers
-                (user_id, name, phone, trial_until, paid_until)
-                VALUES (?, ?, ?, ?, NULL)
-            """, (
-                user_id,
-                message.from_user.first_name,
-                phone,
-                trial_until.isoformat()
-            ))
-
-        states.pop(user_id, None)
-
-        bot.send_message(
-            message.chat.id,
-            "تم تسجيلك كسائق بنجاح ✅\n"
-            "بدأت تجربتك المجانية لمدة 5 أيام.\n"
-            "ستصلك طلبات المشاوير المتاحة.",
-            reply_markup=main_menu()
-        )
-
-    elif (
-        isinstance(states.get(user_id), dict)
-        and states[user_id].get("step") == "phone"
-    ):
-        finish_ride(message, phone)
-
-
-# =========================
-# طلب مشوار
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "📍 طلب مشوار"
-)
-def request_ride(message):
-
-    states[message.from_user.id] = {
-        "step": "pickup"
-    }
-
-    bot.send_message(
-        message.chat.id,
-        "📍 اكتب موقع الانطلاق:"
-    )
-
-
-def finish_ride(message, phone):
-
-    user_id = message.from_user.id
-    data = states.get(user_id)
-
-    if not isinstance(data, dict):
-        return
-
-    pickup = data["pickup"]
-    destination = data["destination"]
-
-    states.pop(user_id, None)
-
-    ride_text = (
-        "🚗 طلب مشوار جديد\n\n"
-        f"📍 الانطلاق: {pickup}\n"
-        f"🏁 الوجهة: {destination}\n"
-        f"📞 رقم الراكب: {phone}\n"
-        f"👤 الراكب: {message.from_user.first_name}"
-    )
-
-    # إرسال الطلب إلى القروبات المسجلة
-    with db() as conn:
-        groups = conn.execute(
-            "SELECT chat_id FROM groups"
-        ).fetchall()
-
-        drivers = conn.execute(
-            "SELECT user_id FROM drivers"
-        ).fetchall()
-
-    for group in groups:
-        try:
-            bot.send_message(
-                group["chat_id"],
-                ride_text
-            )
-        except Exception:
-            logging.exception("تعذر إرسال الطلب للقروب")
-
-    # إرسال الطلب إلى السائقين أصحاب الاشتراكات النشطة
-    sent = 0
-
-    for driver in drivers:
-        if active_driver(driver["user_id"]):
-            try:
-                bot.send_message(
-                    driver["user_id"],
-                    ride_text
-                )
-                sent += 1
-            except Exception:
-                logging.exception("تعذر إرسال الطلب للسائق")
-
-    bot.send_message(
-        message.chat.id,
-        "تم إرسال طلبك للسائقين والقروب ✅\n"
-        f"عدد السائقين الذين وصلهم الطلب: {sent}",
-        reply_markup=main_menu()
-    )
-
-
-@bot.message_handler(
-    func=lambda m: isinstance(
-        states.get(m.from_user.id), dict
-    )
-)
-def ride_steps(message):
-
-    user_id = message.from_user.id
-    data = states.get(user_id)
-
-    if not isinstance(data, dict):
-        return
-
-    step = data.get("step")
-
-    if step == "pickup":
-
-        data["pickup"] = message.text
-        data["step"] = "destination"
-
-        bot.send_message(
-            message.chat.id,
-            "🏁 اكتب الوجهة:"
-        )
-
-    elif step == "destination":
-
-        data["destination"] = message.text
-        data["step"] = "phone"
-
-        states[user_id] = data
-
-        markup = types.ReplyKeyboardMarkup(
-            resize_keyboard=True,
-            one_time_keyboard=True
-        )
-
-        markup.add(types.KeyboardButton(
-            "📱 مشاركة رقم الجوال",
-            request_contact=True
-        ))
-
-        bot.send_message(
-            message.chat.id,
-            "📞 شارك رقم جوالك لإرساله للسائقين:",
-            reply_markup=markup
-        )
-
-
-# =========================
-# الاشتراكات
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "💰 أسعار الاشتراك"
-)
-def show_plans(message):
-
-    bot.send_message(
-        message.chat.id,
-        "💰 أسعار اشتراك السائقين:\n\n"
-        "✅ أول 5 أيام مجانًا\n"
-        "شهر واحد: 30 ريال\n"
-        "شهران: 80 ريال\n"
-        "ثلاثة أشهر: 150 ريال\n\n"
-        "اختر الاشتراك:",
-        reply_markup=plans_menu()
-    )
-
-
-@bot.message_handler(
-    func=lambda m: m.text == "📋 حالة اشتراكي"
-)
-def subscription_status(message):
-
-    with db() as conn:
-        driver = conn.execute(
-            "SELECT * FROM drivers WHERE user_id=?",
-            (message.from_user.id,)
-        ).fetchone()
-
-    if not driver:
-        bot.send_message(
-            message.chat.id,
-            "لم تسجل كسائق حتى الآن."
-        )
-        return
-
-    trial = date_value(driver["trial_until"])
-    paid = date_value(driver["paid_until"])
-
-    if paid and paid > now():
-        status = (
-            f"اشتراكك المدفوع ساري حتى: "
-            f"{paid:%Y-%m-%d}"
-        )
-
-    elif trial and trial > now():
-        status = (
-            f"تجربتك المجانية تنتهي في: "
-            f"{trial:%Y-%m-%d}"
-        )
-
-    else:
-        status = (
-            "انتهت تجربتك أو اشتراكك. "
-            "اختر اشتراكًا للتجديد."
-        )
-
-    bot.send_message(
-        message.chat.id,
-        "📋 حالة اشتراكك:\n\n" + status,
-        reply_markup=main_menu()
-    )
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("plan_")
-)
-def choose_plan(call):
-
-    months = int(call.data.split("_")[1])
-    prices = {1: 30, 2: 80, 3: 150}
-    amount = prices[months]
-
-    with db() as conn:
-        driver = conn.execute(
-            "SELECT * FROM drivers WHERE user_id=?",
-            (call.from_user.id,)
-        ).fetchone()
-
-    if not driver:
-        bot.answer_callback_query(
-            call.id,
-            "سجل كسائق أولًا."
-        )
-        return
-
-    with db() as conn:
-        cursor = conn.execute("""
-            INSERT INTO pending
-            (user_id, plan_months, amount)
-            VALUES (?, ?, ?)
-        """, (call.from_user.id, months, amount))
-
-        payment_id = cursor.lastrowid
-
-    bot.answer_callback_query(call.id)
-
-    bot.send_message(
-        call.message.chat.id,
-        f"قيمة الاشتراك: {amount} ريال\n\n"
-        f"{PAYMENT_DETAILS}\n\n"
-        "بعد التحويل أرسل صورة الإيصال هنا."
-    )
-
-    states[call.from_user.id] = {
-        "step": "receipt",
-        "payment_id": payment_id
-    }
-
-
-# =========================
-# استلام الإيصال ومراجعته
-# =========================
-
-@bot.message_handler(content_types=["photo"])
-def receive_receipt(message):
-
-    user_id = message.from_user.id
-    data = states.get(user_id)
-
-    if (
-        not isinstance(data, dict)
-        or data.get("step") != "receipt"
-    ):
-        bot.send_message(
-            message.chat.id,
-            "اختر الاشتراك أولًا ثم أرسل صورة الإيصال."
-        )
-        return
-
-    payment_id = data["payment_id"]
-    states.pop(user_id, None)
-
-    with db() as conn:
-        payment = conn.execute(
-            "SELECT * FROM pending WHERE id=? AND user_id=?",
-            (payment_id, user_id)
-        ).fetchone()
-
-    if not payment:
-        bot.send_message(
-            message.chat.id,
-            "لم أجد طلب الاشتراك."
-        )
-        return
-
-    markup = types.InlineKeyboardMarkup()
-
-    markup.row(
-        types.InlineKeyboardButton(
-            "✅ موافقة",
-            callback_data=f"approve_{payment_id}"
-        ),
-        types.InlineKeyboardButton(
-            "❌ رفض",
-            callback_data=f"reject_{payment_id}"
-        )
-    )
-
-    bot.send_photo(
-        ADMIN_ID,
-        message.photo[-1].file_id,
-        caption=(
-            f"طلب اشتراك جديد رقم {payment_id}\n"
-            f"المستخدم: {user_id}\n"
-            f"المدة: {payment['plan_months']} شهر\n"
-            f"المبلغ: {payment['amount']} ريال\n\n"
-            "تحقق من وصول المبلغ في البنك قبل الموافقة."
-        ),
-        reply_markup=markup
-    )
-
-    bot.send_message(
-        message.chat.id,
-        "وصل الإيصال للإدارة للمراجعة ✅\n"
-        "سيتم تفعيل الاشتراك بعد التحقق من التحويل.",
-        reply_markup=main_menu()
-    )
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("approve_")
-)
-def approve_payment(call):
-
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(
-            call.id,
-            "غير مصرح لك."
-        )
-        return
-
-    payment_id = int(call.data.split("_")[1])
-
-    with db() as conn:
-
-        payment = conn.execute(
-            "SELECT * FROM pending WHERE id=? AND status='pending'",
-            (payment_id,)
-        ).fetchone()
-
-        if not payment:
-            bot.answer_callback_query(
-                call.id,
-                "الطلب غير متاح."
-            )
-            return
-
-        driver = conn.execute(
-            "SELECT * FROM drivers WHERE user_id=?",
-            (payment["user_id"],)
-        ).fetchone()
-
-        if not driver:
-            bot.answer_callback_query(
-                call.id,
-                "السائق غير موجود."
-            )
-            return
-
-        current = now()
-        old_paid = date_value(driver["paid_until"])
-
-        start_date = (
-            max(current, old_paid)
-            if old_paid else current
-        )
-
-        new_date = start_date + timedelta(
-            days=30 * payment["plan_months"]
-        )
-
-        conn.execute(
-            "UPDATE drivers SET paid_until=? WHERE user_id=?",
-            (new_date.isoformat(), payment["user_id"])
-        )
-
-        conn.execute(
-            "UPDATE pending SET status='approved' WHERE id=?",
-            (payment_id,)
-        )
-
-    bot.answer_callback_query(call.id, "تم التفعيل.")
-
-    bot.edit_message_caption(
-        "✅ تمت الموافقة على الاشتراك وتفعيله.",
-        call.message.chat.id,
-        call.message.message_id
-    )
-
-    bot.send_message(
-        payment["user_id"],
-        f"تم تفعيل اشتراكك بنجاح ✅\n"
-        f"ينتهي في: {new_date:%Y-%m-%d}"
-    )
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("reject_")
-)
-def reject_payment(call):
-
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(
-            call.id,
-            "غير مصرح لك."
-        )
-        return
-
-    payment_id = int(call.data.split("_")[1])
-
-    with db() as conn:
-
-        payment = conn.execute(
-            "SELECT * FROM pending WHERE id=? AND status='pending'",
-            (payment_id,)
-        ).fetchone()
-
-        if not payment:
-            bot.answer_callback_query(
-                call.id,
-                "الطلب غير متاح."
-            )
-            return
-
-        conn.execute(
-            "UPDATE pending SET status='rejected' WHERE id=?",
-            (payment_id,)
-        )
-
-    bot.answer_callback_query(call.id, "تم الرفض.")
-
-    bot.edit_message_caption(
-        "❌ تم رفض طلب الاشتراك.",
-        call.message.chat.id,
-        call.message.message_id
-    )
-
-    bot.send_message(
-        payment["user_id"],
-        "تعذر قبول الإيصال. يرجى التواصل مع الإدارة."
-    )
-
-
-# =========================
-# صفحة فحص Render
+# صفحة Render
 # =========================
 
 @app.route("/")
 def home():
-    return "Makkah Rides Bot is running"
+    return "Makkah Transport Bot is Running!"
 
 
 def run_web():
+    port = int(os.environ.get("PORT", 10000))
     app.run(
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
+        port=port,
+        use_reloader=False
     )
 
 
 # =========================
-# تشغيل البوت
+# تشغيل البرنامج
 # =========================
 
-if __name__ == "__main__":
-
+def main():
     setup_db()
+
+    threading.Thread(
+        target=run_web,
+        daemon=True
+    ).start()
+
+    logging.info("بدأ تشغيل بوت مشاوير مكة")
 
     lock_file = open("/tmp/makkah_bot.lock", "w")
 
@@ -803,19 +929,15 @@ if __name__ == "__main__":
             fcntl.LOCK_EX | fcntl.LOCK_NB
         )
     except BlockingIOError:
-        raise RuntimeError(
-            "هناك نسخة أخرى من البوت تعمل بالفعل"
-        )
-
-    threading.Thread(
-        target=run_web,
-        daemon=True
-    ).start()
-
-    logging.info("بدأ تشغيل بوت مشاوير مكة")
+        logging.error("هناك نسخة أخرى من البوت تعمل بالفعل")
+        return
 
     bot.infinity_polling(
         skip_pending=True,
         timeout=30,
         long_polling_timeout=30
     )
+
+
+if __name__ == "__main__":
+    main()
