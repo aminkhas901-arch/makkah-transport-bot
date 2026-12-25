@@ -17,6 +17,7 @@ from flask import Flask
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 9191873693
+
 PAYMENT_DETAILS = os.getenv(
     "PAYMENT_DETAILS",
     "التحويل إلى حساب الراجحي باسم أمين بخش"
@@ -78,7 +79,6 @@ def setup_db():
         )
     """)
 
-    # طلبات المشاوير
     cur.execute("""
         CREATE TABLE IF NOT EXISTS rides (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,7 +92,6 @@ def setup_db():
         )
     """)
 
-    # محادثة مستقلة لكل سائق مع كل طلب
     cur.execute("""
         CREATE TABLE IF NOT EXISTS ride_contacts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,6 +168,7 @@ def get_contact(contact_id):
 
 def chat_button(contact_id):
     markup = types.InlineKeyboardMarkup()
+
     markup.add(
         types.InlineKeyboardButton(
             "💬 فتح المحادثة / الرد",
@@ -179,6 +179,7 @@ def chat_button(contact_id):
             callback_data=f"endchat_{contact_id}"
         )
     )
+
     return markup
 
 
@@ -190,7 +191,6 @@ def driver_can_use_contact(user_id, contact):
 
 
 def redact_phone_numbers(value):
-    # إخفاء أرقام الجوال السعودية المكتوبة داخل الرسائل
     pattern = r"(?<!\d)(?:(?:\+?966|00966)\s?5\d{8}|05\d{8})(?!\d)"
     return re.sub(pattern, "[رقم محجوب]", value)
 
@@ -798,7 +798,6 @@ def callbacks(call):
 
     bot.answer_callback_query(call.id)
 
-
 # =========================
 # استقبال رسائل المحادثات
 # =========================
@@ -879,8 +878,6 @@ def relay_chat_message(message):
 
         return
 
-    # نسمح بالنصوص فقط حتى لا يتم تبادل أرقام الجوال
-    # أو بطاقات الاتصال أو وسائط تحمل بيانات شخصية.
     if message.content_type != "text":
         bot.send_message(
             user_id,
@@ -950,6 +947,7 @@ def handle_text(message):
 
     step = state.get("step")
 
+    # تسجيل اسم السائق
     if step == "driver_name":
         state["name"] = text_value
         state["step"] = "driver_phone"
@@ -960,6 +958,7 @@ def handle_text(message):
             reply_markup=phone_button()
         )
 
+    # موقع الانطلاق للعميل
     elif step == "pickup":
         state["pickup"] = text_value
         state["step"] = "destination"
@@ -969,19 +968,28 @@ def handle_text(message):
             "📍 اكتب الوجهة المطلوبة:"
         )
 
+    # الوجهة: إرسال الطلب مباشرة بدون رقم جوال
     elif step == "destination":
-        state["destination"] = text_value
-        state["step"] = "ride_phone"
+        pickup = state.get("pickup", "")
+        destination = text_value
+
+        finish_ride(
+            message,
+            pickup,
+            destination
+        )
+
+        states.pop(user_id, None)
 
         bot.send_message(
             user_id,
-            "أرسل رقم جوالك للتواصل معك:",
-            reply_markup=phone_button()
+            "القائمة الرئيسية:",
+            reply_markup=main_menu()
         )
 
 
 # =========================
-# استقبال رقم الجوال
+# استقبال رقم جوال السائق فقط
 # =========================
 
 @bot.message_handler(content_types=["contact"])
@@ -1035,7 +1043,10 @@ def handle_contact(message):
             ON CONFLICT(user_id) DO UPDATE SET
                 name=excluded.name,
                 phone=excluded.phone,
-                trial_until=COALESCE(drivers.trial_until, excluded.trial_until),
+                trial_until=COALESCE(
+                    drivers.trial_until,
+                    excluded.trial_until
+                ),
                 paid_until=drivers.paid_until
         """, (
             user_id,
@@ -1074,31 +1085,12 @@ def handle_contact(message):
             reply_markup=main_menu()
         )
 
-    elif state.get("step") == "ride_phone":
-        pickup = state.get("pickup", "")
-        destination = state.get("destination", "")
-
-        finish_ride(
-            message,
-            pickup,
-            destination,
-            phone
-        )
-
-        states.pop(user_id, None)
-
-        bot.send_message(
-            user_id,
-            "القائمة الرئيسية:",
-            reply_markup=main_menu()
-        )
-
 
 # =========================
-# إرسال طلب المشوار
+# إرسال طلب المشوار بدون رقم العميل
 # =========================
 
-def finish_ride(message, pickup, destination, phone):
+def finish_ride(message, pickup, destination):
     user_id = message.from_user.id
 
     passenger_name = (
@@ -1106,18 +1098,16 @@ def finish_ride(message, pickup, destination, phone):
     )
 
     conn = db_connect()
-
     cur = conn.cursor()
 
     cur.execute("""
         INSERT INTO rides
         (passenger_id, passenger_name, phone, pickup, destination,
          status, created_at)
-        VALUES (?, ?, ?, ?, ?, 'open', ?)
+        VALUES (?, ?, NULL, ?, ?, 'open', ?)
     """, (
         user_id,
         passenger_name,
-        phone,
         pickup,
         destination,
         datetime.now().isoformat()
@@ -1136,7 +1126,6 @@ def finish_ride(message, pickup, destination, phone):
     conn.commit()
     conn.close()
 
-    # رقم الطلب فقط، بدون رقم جوال العميل
     ride_text = (
         "🚗 طلب مشوار جديد - مشاوير مكة\n\n"
         f"🔢 رقم الطلب: {ride_id}\n"
@@ -1177,7 +1166,7 @@ def finish_ride(message, pickup, destination, phone):
                 group["chat_id"]
             )
 
-    # إرسال الطلب للسائقين النشطين
+    # إرسال الطلب للسائقين أصحاب الاشتراك الفعال
     for driver in drivers:
         driver_id = driver["user_id"]
 
@@ -1217,7 +1206,7 @@ def finish_ride(message, pickup, destination, phone):
             "يرجى المحاولة لاحقاً أو التواصل مع الإدارة."
         )
 
-    # تقرير الإدارة فقط يحتوي على رقم العميل
+    # تقرير الإدارة بدون رقم جوال العميل
     try:
         bot.send_message(
             ADMIN_ID,
@@ -1225,7 +1214,6 @@ def finish_ride(message, pickup, destination, phone):
             f"رقم الطلب: {ride_id}\n"
             f"الراكب: {passenger_name}\n"
             f"رقم المستخدم: {user_id}\n"
-            f"رقم الجوال: {phone}\n"
             f"الانطلاق: {pickup}\n"
             f"الوجهة: {destination}\n\n"
             f"القروبات المسجلة: {len(groups)}\n"
