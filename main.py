@@ -264,7 +264,57 @@ def phone_button():
 # =========================
 # تشغيل البوت
 # =========================
+@bot.message_handler(commands=['admin'])
+def admin_panel(message):
+    if message.from_user.id != ADMIN_ID:
+        return
 
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("📊 الإحصائيات", callback_data="admin_stats"),
+        types.InlineKeyboardButton("👥 السائقون", callback_data="admin_drivers"),
+        types.InlineKeyboardButton("💳 الاشتراكات", callback_data="admin_subscriptions"),
+        types.InlineKeyboardButton("📢 القروبات", callback_data="admin_groups")
+    )
+@bot.callback_query_handler(func=lambda call: call.data.startswith("admin_"))
+def admin_buttons(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "غير مصرح لك")
+        return
+
+    if call.data == "admin_stats":
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "📊 إحصائيات مشاوير مكة\n\n"
+            "سيتم ربط الإحصائيات الفعلية بقاعدة البيانات."
+        )
+
+    elif call.data == "admin_drivers":
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "👥 قائمة السائقين\n\nسيتم ربطها بقاعدة البيانات."
+        )
+
+    elif call.data == "admin_subscriptions":
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "💳 طلبات الاشتراك\n\nسيتم ربطها بقاعدة البيانات."
+        )
+
+    elif call.data == "admin_groups":
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            "📢 القروبات المسجلة\n\nسيتم ربطها بقاعدة البيانات."
+        )
+    bot.send_message(
+        message.chat.id,
+        "🛠 لوحة تحكم مشاوير مكة",
+        reply_markup=markup
+    )
 @bot.message_handler(commands=["start"])
 def start(message):
     if message.chat.type != "private":
