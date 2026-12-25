@@ -284,7 +284,7 @@ def help_command(message):
 @app.route("/")
 def home():
     return "Bot is running"
-
+bot.remove_webhook()
 def run_bot():
     bot.infinity_polling(skip_pending=True)
 
