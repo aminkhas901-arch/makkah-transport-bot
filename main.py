@@ -16,9 +16,11 @@ from flask import Flask
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 9191873693
+
 PAYMENT_DETAILS = os.getenv(
     "PAYMENT_DETAILS",
-    "التحويل إلى حساب الراجحي باسم: أمين بخش\nللحصول على بيانات التحويل تواصل مع الإدارة."
+    "التحويل إلى حساب الراجحي باسم: أمين بخش\n"
+    "للحصول على بيانات التحويل تواصل مع الإدارة."
 )
 
 if not BOT_TOKEN:
@@ -52,6 +54,7 @@ def setup_db():
                 paid_until TEXT
             )
         """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS pending (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,6 +62,13 @@ def setup_db():
                 plan_months INTEGER,
                 amount INTEGER,
                 status TEXT DEFAULT 'pending'
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS groups (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT
             )
         """)
 
@@ -88,12 +98,22 @@ def active_driver(user_id):
 
     trial = date_value(driver["trial_until"])
     paid = date_value(driver["paid_until"])
-    current = now()
 
     return bool(
-        (trial and trial > current) or
-        (paid and paid > current)
+        (trial and trial > now()) or
+        (paid and paid > now())
     )
+
+
+def save_group(chat):
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    with db() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO groups (chat_id, title)
+            VALUES (?, ?)
+        """, (chat.id, chat.title or "قروب مشاوير مكة"))
 
 
 # =========================
@@ -112,24 +132,22 @@ def main_menu():
 
 def plans_menu():
     markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton(
-            "شهر - 30 ريال",
-            callback_data="plan_1"
-        )
-    )
-    markup.add(
-        types.InlineKeyboardButton(
-            "شهران - 80 ريال",
-            callback_data="plan_2"
-        )
-    )
-    markup.add(
-        types.InlineKeyboardButton(
-            "3 أشهر - 150 ريال",
-            callback_data="plan_3"
-        )
-    )
+
+    markup.add(types.InlineKeyboardButton(
+        "شهر - 30 ريال",
+        callback_data="plan_1"
+    ))
+
+    markup.add(types.InlineKeyboardButton(
+        "شهران - 80 ريال",
+        callback_data="plan_2"
+    ))
+
+    markup.add(types.InlineKeyboardButton(
+        "3 أشهر - 150 ريال",
+        callback_data="plan_3"
+    ))
+
     return markup
 
 
@@ -140,6 +158,7 @@ def plans_menu():
 @bot.message_handler(commands=["start"])
 def start(message):
     states.pop(message.from_user.id, None)
+
     bot.send_message(
         message.chat.id,
         "أهلًا بك في بوت مشاوير مكة 🚗\n\n"
@@ -149,11 +168,87 @@ def start(message):
 
 
 # =========================
+# مراقبة القروبات
+# =========================
+
+@bot.message_handler(
+    content_types=[
+        "text", "photo", "audio", "document",
+        "sticker", "video", "video_note",
+        "voice", "location", "contact",
+        "venue", "animation", "poll", "dice",
+        "new_chat_members"
+    ],
+    func=lambda m: m.chat.type in ("group", "supergroup")
+)
+def monitor_group(message):
+
+    save_group(message.chat)
+
+    # إشعار الإدارة عند دخول أعضاء جدد
+    if message.new_chat_members:
+        for member in message.new_chat_members:
+            if member.is_bot:
+                continue
+
+            try:
+                bot.send_message(
+                    ADMIN_ID,
+                    "👤 عضو جديد دخل القروب\n\n"
+                    f"الاسم: {member.first_name}\n"
+                    f"المعرف: @{member.username or 'غير موجود'}\n"
+                    f"ID: {member.id}\n"
+                    f"القروب: {message.chat.title}"
+                )
+            except Exception:
+                logging.exception("تعذر إشعار الإدارة")
+
+        return
+
+    sender = message.from_user
+
+    if not sender or sender.is_bot:
+        return
+
+    username = (
+        f"@{sender.username}"
+        if sender.username else "لا يوجد"
+    )
+
+    content = message.text or message.caption or "رسالة أو مرفق"
+
+    try:
+        bot.send_message(
+            ADMIN_ID,
+            "📩 رسالة جديدة في قروب مشاوير مكة\n\n"
+            f"القروب: {message.chat.title}\n"
+            f"الاسم: {sender.first_name}\n"
+            f"المعرف: {username}\n"
+            f"رقم العضو: {sender.id}\n\n"
+            f"الرسالة:\n{content}"
+        )
+
+        # نسخ الصور والملفات والمقاطع للإدارة
+        if message.content_type != "text":
+            bot.copy_message(
+                ADMIN_ID,
+                message.chat.id,
+                message.message_id
+            )
+
+    except Exception:
+        logging.exception("تعذر إرسال رسالة القروب للإدارة")
+
+
+# =========================
 # تسجيل السائق
 # =========================
 
-@bot.message_handler(func=lambda m: m.text == "🚗 التسجيل كسائق")
+@bot.message_handler(
+    func=lambda m: m.text == "🚗 التسجيل كسائق"
+)
 def register_driver(message):
+
     user_id = message.from_user.id
 
     with db() as conn:
@@ -176,12 +271,11 @@ def register_driver(message):
         resize_keyboard=True,
         one_time_keyboard=True
     )
-    markup.add(
-        types.KeyboardButton(
-            "📱 مشاركة رقم الجوال",
-            request_contact=True
-        )
-    )
+
+    markup.add(types.KeyboardButton(
+        "📱 مشاركة رقم الجوال",
+        request_contact=True
+    ))
 
     bot.send_message(
         message.chat.id,
@@ -192,6 +286,7 @@ def register_driver(message):
 
 @bot.message_handler(content_types=["contact"])
 def receive_contact(message):
+
     user_id = message.from_user.id
 
     if not message.contact:
@@ -207,6 +302,7 @@ def receive_contact(message):
     phone = message.contact.phone_number
 
     if states.get(user_id) == "driver_phone":
+
         trial_until = now() + timedelta(days=5)
 
         with db() as conn:
@@ -231,7 +327,10 @@ def receive_contact(message):
             reply_markup=main_menu()
         )
 
-    elif states.get(user_id) == "ride_phone":
+    elif (
+        isinstance(states.get(user_id), dict)
+        and states[user_id].get("step") == "phone"
+    ):
         finish_ride(message, phone)
 
 
@@ -239,10 +338,12 @@ def receive_contact(message):
 # طلب مشوار
 # =========================
 
-@bot.message_handler(func=lambda m: m.text == "📍 طلب مشوار")
+@bot.message_handler(
+    func=lambda m: m.text == "📍 طلب مشوار"
+)
 def request_ride(message):
-    user_id = message.from_user.id
-    states[user_id] = {
+
+    states[message.from_user.id] = {
         "step": "pickup"
     }
 
@@ -253,6 +354,7 @@ def request_ride(message):
 
 
 def finish_ride(message, phone):
+
     user_id = message.from_user.id
     data = states.get(user_id)
 
@@ -272,12 +374,27 @@ def finish_ride(message, phone):
         f"👤 الراكب: {message.from_user.first_name}"
     )
 
-    sent = 0
-
+    # إرسال الطلب إلى القروبات المسجلة
     with db() as conn:
+        groups = conn.execute(
+            "SELECT chat_id FROM groups"
+        ).fetchall()
+
         drivers = conn.execute(
             "SELECT user_id FROM drivers"
         ).fetchall()
+
+    for group in groups:
+        try:
+            bot.send_message(
+                group["chat_id"],
+                ride_text
+            )
+        except Exception:
+            logging.exception("تعذر إرسال الطلب للقروب")
+
+    # إرسال الطلب إلى السائقين أصحاب الاشتراكات النشطة
+    sent = 0
 
     for driver in drivers:
         if active_driver(driver["user_id"]):
@@ -288,11 +405,11 @@ def finish_ride(message, phone):
                 )
                 sent += 1
             except Exception:
-                logging.exception("تعذر إرسال الطلب إلى سائق")
+                logging.exception("تعذر إرسال الطلب للسائق")
 
     bot.send_message(
         message.chat.id,
-        "تم إرسال طلبك للسائقين المتاحين ✅\n"
+        "تم إرسال طلبك للسائقين والقروب ✅\n"
         f"عدد السائقين الذين وصلهم الطلب: {sent}",
         reply_markup=main_menu()
     )
@@ -304,6 +421,7 @@ def finish_ride(message, phone):
     )
 )
 def ride_steps(message):
+
     user_id = message.from_user.id
     data = states.get(user_id)
 
@@ -313,32 +431,32 @@ def ride_steps(message):
     step = data.get("step")
 
     if step == "pickup":
+
         data["pickup"] = message.text
         data["step"] = "destination"
+
         bot.send_message(
             message.chat.id,
             "🏁 اكتب الوجهة:"
         )
 
     elif step == "destination":
+
         data["destination"] = message.text
         data["step"] = "phone"
+
         states[user_id] = data
-        states[user_id] = {
-            **data,
-            "step": "phone"
-        }
 
         markup = types.ReplyKeyboardMarkup(
             resize_keyboard=True,
             one_time_keyboard=True
         )
-        markup.add(
-            types.KeyboardButton(
-                "📱 مشاركة رقم الجوال",
-                request_contact=True
-            )
-        )
+
+        markup.add(types.KeyboardButton(
+            "📱 مشاركة رقم الجوال",
+            request_contact=True
+        ))
+
         bot.send_message(
             message.chat.id,
             "📞 شارك رقم جوالك لإرساله للسائقين:",
@@ -350,8 +468,11 @@ def ride_steps(message):
 # الاشتراكات
 # =========================
 
-@bot.message_handler(func=lambda m: m.text == "💰 أسعار الاشتراك")
+@bot.message_handler(
+    func=lambda m: m.text == "💰 أسعار الاشتراك"
+)
 def show_plans(message):
+
     bot.send_message(
         message.chat.id,
         "💰 أسعار اشتراك السائقين:\n\n"
@@ -364,8 +485,11 @@ def show_plans(message):
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "📋 حالة اشتراكي")
+@bot.message_handler(
+    func=lambda m: m.text == "📋 حالة اشتراكي"
+)
 def subscription_status(message):
+
     with db() as conn:
         driver = conn.execute(
             "SELECT * FROM drivers WHERE user_id=?",
@@ -383,11 +507,22 @@ def subscription_status(message):
     paid = date_value(driver["paid_until"])
 
     if paid and paid > now():
-        status = f"اشتراكك المدفوع ساري حتى: {paid:%Y-%m-%d}"
+        status = (
+            f"اشتراكك المدفوع ساري حتى: "
+            f"{paid:%Y-%m-%d}"
+        )
+
     elif trial and trial > now():
-        status = f"تجربتك المجانية تنتهي في: {trial:%Y-%m-%d}"
+        status = (
+            f"تجربتك المجانية تنتهي في: "
+            f"{trial:%Y-%m-%d}"
+        )
+
     else:
-        status = "انتهت تجربتك أو اشتراكك. اختر اشتراكًا للتجديد."
+        status = (
+            "انتهت تجربتك أو اشتراكك. "
+            "اختر اشتراكًا للتجديد."
+        )
 
     bot.send_message(
         message.chat.id,
@@ -400,6 +535,7 @@ def subscription_status(message):
     func=lambda call: call.data.startswith("plan_")
 )
 def choose_plan(call):
+
     months = int(call.data.split("_")[1])
     prices = {1: 30, 2: 80, 3: 150}
     amount = prices[months]
@@ -419,9 +555,11 @@ def choose_plan(call):
 
     with db() as conn:
         cursor = conn.execute("""
-            INSERT INTO pending (user_id, plan_months, amount)
+            INSERT INTO pending
+            (user_id, plan_months, amount)
             VALUES (?, ?, ?)
         """, (call.from_user.id, months, amount))
+
         payment_id = cursor.lastrowid
 
     bot.answer_callback_query(call.id)
@@ -445,10 +583,14 @@ def choose_plan(call):
 
 @bot.message_handler(content_types=["photo"])
 def receive_receipt(message):
+
     user_id = message.from_user.id
     data = states.get(user_id)
 
-    if not isinstance(data, dict) or data.get("step") != "receipt":
+    if (
+        not isinstance(data, dict)
+        or data.get("step") != "receipt"
+    ):
         bot.send_message(
             message.chat.id,
             "اختر الاشتراك أولًا ثم أرسل صورة الإيصال."
@@ -472,6 +614,7 @@ def receive_receipt(message):
         return
 
     markup = types.InlineKeyboardMarkup()
+
     markup.row(
         types.InlineKeyboardButton(
             "✅ موافقة",
@@ -508,20 +651,28 @@ def receive_receipt(message):
     func=lambda call: call.data.startswith("approve_")
 )
 def approve_payment(call):
+
     if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "غير مصرح لك.")
+        bot.answer_callback_query(
+            call.id,
+            "غير مصرح لك."
+        )
         return
 
     payment_id = int(call.data.split("_")[1])
 
     with db() as conn:
+
         payment = conn.execute(
             "SELECT * FROM pending WHERE id=? AND status='pending'",
             (payment_id,)
         ).fetchone()
 
         if not payment:
-            bot.answer_callback_query(call.id, "الطلب غير متاح.")
+            bot.answer_callback_query(
+                call.id,
+                "الطلب غير متاح."
+            )
             return
 
         driver = conn.execute(
@@ -529,9 +680,21 @@ def approve_payment(call):
             (payment["user_id"],)
         ).fetchone()
 
+        if not driver:
+            bot.answer_callback_query(
+                call.id,
+                "السائق غير موجود."
+            )
+            return
+
         current = now()
-        old_paid = date_value(driver["paid_until"]) if driver else None
-        start_date = max(current, old_paid) if old_paid else current
+        old_paid = date_value(driver["paid_until"])
+
+        start_date = (
+            max(current, old_paid)
+            if old_paid else current
+        )
+
         new_date = start_date + timedelta(
             days=30 * payment["plan_months"]
         )
@@ -540,17 +703,20 @@ def approve_payment(call):
             "UPDATE drivers SET paid_until=? WHERE user_id=?",
             (new_date.isoformat(), payment["user_id"])
         )
+
         conn.execute(
             "UPDATE pending SET status='approved' WHERE id=?",
             (payment_id,)
         )
 
     bot.answer_callback_query(call.id, "تم التفعيل.")
+
     bot.edit_message_caption(
         "✅ تمت الموافقة على الاشتراك وتفعيله.",
         call.message.chat.id,
         call.message.message_id
     )
+
     bot.send_message(
         payment["user_id"],
         f"تم تفعيل اشتراكك بنجاح ✅\n"
@@ -562,20 +728,28 @@ def approve_payment(call):
     func=lambda call: call.data.startswith("reject_")
 )
 def reject_payment(call):
+
     if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "غير مصرح لك.")
+        bot.answer_callback_query(
+            call.id,
+            "غير مصرح لك."
+        )
         return
 
     payment_id = int(call.data.split("_")[1])
 
     with db() as conn:
+
         payment = conn.execute(
             "SELECT * FROM pending WHERE id=? AND status='pending'",
             (payment_id,)
         ).fetchone()
 
         if not payment:
-            bot.answer_callback_query(call.id, "الطلب غير متاح.")
+            bot.answer_callback_query(
+                call.id,
+                "الطلب غير متاح."
+            )
             return
 
         conn.execute(
@@ -584,11 +758,13 @@ def reject_payment(call):
         )
 
     bot.answer_callback_query(call.id, "تم الرفض.")
+
     bot.edit_message_caption(
         "❌ تم رفض طلب الاشتراك.",
         call.message.chat.id,
         call.message.message_id
     )
+
     bot.send_message(
         payment["user_id"],
         "تعذر قبول الإيصال. يرجى التواصل مع الإدارة."
@@ -612,21 +788,24 @@ def run_web():
 
 
 # =========================
-# تشغيل واحد فقط للاستقبال
+# تشغيل البوت
 # =========================
 
 if __name__ == "__main__":
+
     setup_db()
 
-    # منع تشغيل نسختين داخل نفس البيئة
     lock_file = open("/tmp/makkah_bot.lock", "w")
+
     try:
         fcntl.flock(
             lock_file,
             fcntl.LOCK_EX | fcntl.LOCK_NB
         )
     except BlockingIOError:
-        raise RuntimeError("هناك نسخة أخرى من البوت تعمل بالفعل")
+        raise RuntimeError(
+            "هناك نسخة أخرى من البوت تعمل بالفعل"
+        )
 
     threading.Thread(
         target=run_web,
@@ -635,7 +814,6 @@ if __name__ == "__main__":
 
     logging.info("بدأ تشغيل بوت مشاوير مكة")
 
-    # لا تشغل polling في أي خيط آخر أو نسخة ثانية
     bot.infinity_polling(
         skip_pending=True,
         timeout=30,
