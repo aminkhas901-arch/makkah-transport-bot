@@ -1,5 +1,6 @@
 
 import os
+import re
 import sqlite3
 import threading
 import logging
@@ -34,6 +35,7 @@ logging.basicConfig(
 
 DB_NAME = "rides.db"
 states = {}
+
 
 # =========================
 # قاعدة البيانات
@@ -76,6 +78,32 @@ def setup_db():
         )
     """)
 
+    # طلبات المشاوير
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rides (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            passenger_id INTEGER NOT NULL,
+            passenger_name TEXT,
+            phone TEXT,
+            pickup TEXT,
+            destination TEXT,
+            status TEXT DEFAULT 'open',
+            created_at TEXT
+        )
+    """)
+
+    # محادثة مستقلة لكل سائق مع كل طلب
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ride_contacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ride_id INTEGER NOT NULL,
+            driver_id INTEGER NOT NULL,
+            active INTEGER DEFAULT 1,
+            created_at TEXT,
+            UNIQUE(ride_id, driver_id)
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -108,6 +136,7 @@ def active_driver(user_id):
 
     for field in ("trial_until", "paid_until"):
         value = row[field]
+
         if value:
             try:
                 if datetime.fromisoformat(value) > now:
@@ -116,6 +145,54 @@ def active_driver(user_id):
                 pass
 
     return False
+
+
+def get_contact(contact_id):
+    conn = db_connect()
+
+    row = conn.execute("""
+        SELECT
+            rc.*,
+            r.passenger_id,
+            r.passenger_name,
+            r.pickup,
+            r.destination,
+            r.status AS ride_status
+        FROM ride_contacts rc
+        JOIN rides r ON r.id = rc.ride_id
+        WHERE rc.id=?
+    """, (contact_id,)).fetchone()
+
+    conn.close()
+    return row
+
+
+def chat_button(contact_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton(
+            "💬 فتح المحادثة / الرد",
+            callback_data=f"select_chat_{contact_id}"
+        ),
+        types.InlineKeyboardButton(
+            "🔒 إنهاء المحادثة",
+            callback_data=f"endchat_{contact_id}"
+        )
+    )
+    return markup
+
+
+def driver_can_use_contact(user_id, contact):
+    if user_id == contact["driver_id"]:
+        return active_driver(user_id)
+
+    return user_id == contact["passenger_id"]
+
+
+def redact_phone_numbers(value):
+    # إخفاء أرقام الجوال السعودية المكتوبة داخل الرسائل
+    pattern = r"(?<!\d)(?:(?:\+?966|00966)\s?5\d{8}|05\d{8})(?!\d)"
+    return re.sub(pattern, "[رقم محجوب]", value)
 
 
 # =========================
@@ -173,12 +250,14 @@ def phone_button():
         resize_keyboard=True,
         one_time_keyboard=True
     )
+
     markup.add(
         types.KeyboardButton(
             "📱 مشاركة رقم الجوال",
             request_contact=True
         )
     )
+
     return markup
 
 
@@ -202,7 +281,7 @@ def start(message):
 
 
 # =========================
-# تسجيل القروب يدويًا
+# تسجيل القروب
 # =========================
 
 @bot.message_handler(commands=["setgroup"])
@@ -220,12 +299,6 @@ def set_group_command(message):
         message,
         "✅ تم تسجيل هذا القروب بنجاح.\n"
         "ستصل إليه طلبات المشاوير بإذن الله."
-    )
-
-    logging.info(
-        "تم تسجيل القروب: %s - %s",
-        message.chat.id,
-        message.chat.title
     )
 
 
@@ -262,7 +335,7 @@ def show_groups(message):
 
 
 # =========================
-# أزرار القائمة
+# أزرار البوت
 # =========================
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -270,6 +343,235 @@ def callbacks(call):
     user_id = call.from_user.id
     data = call.data
 
+    # فتح محادثة مع عميل
+    if data.startswith("contact_ride_"):
+        try:
+            ride_id = int(data.replace("contact_ride_", ""))
+        except ValueError:
+            bot.answer_callback_query(call.id, "طلب غير صحيح.")
+            return
+
+        if not active_driver(user_id):
+            bot.answer_callback_query(
+                call.id,
+                "اشتراكك أو تجربتك المجانية منتهية. جدد اشتراكك أولاً.",
+                show_alert=True
+            )
+            return
+
+        conn = db_connect()
+
+        ride = conn.execute(
+            "SELECT * FROM rides WHERE id=?",
+            (ride_id,)
+        ).fetchone()
+
+        if not ride or ride["status"] != "open":
+            conn.close()
+            bot.answer_callback_query(
+                call.id,
+                "هذا الطلب غير متاح حالياً.",
+                show_alert=True
+            )
+            return
+
+        if ride["passenger_id"] == user_id:
+            conn.close()
+            bot.answer_callback_query(
+                call.id,
+                "لا يمكنك التواصل مع نفسك.",
+                show_alert=True
+            )
+            return
+
+        conn.execute("""
+            INSERT OR IGNORE INTO ride_contacts
+            (ride_id, driver_id, active, created_at)
+            VALUES (?, ?, 1, ?)
+        """, (
+            ride_id,
+            user_id,
+            datetime.now().isoformat()
+        ))
+
+        conn.execute("""
+            UPDATE ride_contacts
+            SET active=1
+            WHERE ride_id=? AND driver_id=?
+        """, (ride_id, user_id))
+
+        contact = conn.execute("""
+            SELECT id FROM ride_contacts
+            WHERE ride_id=? AND driver_id=?
+        """, (ride_id, user_id)).fetchone()
+
+        conn.commit()
+        conn.close()
+
+        contact_id = contact["id"]
+
+        states[user_id] = {
+            "step": "chat",
+            "contact_id": contact_id
+        }
+
+        try:
+            bot.send_message(
+                ride["passenger_id"],
+                "🚗 سائق مهتم بطلب مشوارك.\n\n"
+                f"الانطلاق: {ride['pickup']}\n"
+                f"الوجهة: {ride['destination']}\n\n"
+                "يمكنك فتح المحادثة والرد عليه من الزر التالي:",
+                reply_markup=chat_button(contact_id)
+            )
+
+            bot.send_message(
+                user_id,
+                "✅ تم فتح محادثتك مع العميل.\n\n"
+                "اكتب رسالتك هنا وسيتم إرسالها للعميل عن طريق البوت.\n"
+                "لن يظهر رقم جوالك أو رقم العميل.",
+                reply_markup=chat_button(contact_id)
+            )
+
+            bot.answer_callback_query(
+                call.id,
+                "تم فتح المحادثة بنجاح."
+            )
+
+        except Exception:
+            conn = db_connect()
+            conn.execute(
+                "UPDATE ride_contacts SET active=0 WHERE id=?",
+                (contact_id,)
+            )
+            conn.commit()
+            conn.close()
+
+            bot.answer_callback_query(
+                call.id,
+                "تعذر الوصول للعميل. تأكد أنه بدأ البوت.",
+                show_alert=True
+            )
+
+        return
+
+    # اختيار محادثة معينة
+    if data.startswith("select_chat_"):
+        try:
+            contact_id = int(data.replace("select_chat_", ""))
+        except ValueError:
+            bot.answer_callback_query(call.id, "محادثة غير صحيحة.")
+            return
+
+        contact = get_contact(contact_id)
+
+        if not contact or not contact["active"]:
+            bot.answer_callback_query(
+                call.id,
+                "هذه المحادثة منتهية.",
+                show_alert=True
+            )
+            return
+
+        if not driver_can_use_contact(user_id, contact):
+            bot.answer_callback_query(
+                call.id,
+                "غير مسموح لك بدخول هذه المحادثة.",
+                show_alert=True
+            )
+            return
+
+        states[user_id] = {
+            "step": "chat",
+            "contact_id": contact_id
+        }
+
+        bot.answer_callback_query(
+            call.id,
+            "تم اختيار المحادثة. اكتب رسالتك الآن."
+        )
+
+        bot.send_message(
+            user_id,
+            "💬 المحادثة جاهزة. اكتب رسالتك الآن.",
+            reply_markup=chat_button(contact_id)
+        )
+        return
+
+    # إنهاء المحادثة
+    if data.startswith("endchat_"):
+        try:
+            contact_id = int(data.replace("endchat_", ""))
+        except ValueError:
+            bot.answer_callback_query(call.id, "محادثة غير صحيحة.")
+            return
+
+        contact = get_contact(contact_id)
+
+        if not contact:
+            bot.answer_callback_query(call.id, "المحادثة غير موجودة.")
+            return
+
+        if user_id not in (
+            contact["driver_id"],
+            contact["passenger_id"]
+        ):
+            bot.answer_callback_query(
+                call.id,
+                "غير مسموح لك.",
+                show_alert=True
+            )
+            return
+
+        conn = db_connect()
+        conn.execute(
+            "UPDATE ride_contacts SET active=0 WHERE id=?",
+            (contact_id,)
+        )
+        conn.commit()
+        conn.close()
+
+        for person_id in (
+            contact["driver_id"],
+            contact["passenger_id"]
+        ):
+            current = states.get(person_id, {})
+            if current.get("contact_id") == contact_id:
+                states.pop(person_id, None)
+
+        other_id = (
+            contact["passenger_id"]
+            if user_id == contact["driver_id"]
+            else contact["driver_id"]
+        )
+
+        try:
+            bot.send_message(
+                other_id,
+                "🔒 تم إنهاء المحادثة من الطرف الآخر."
+            )
+        except Exception:
+            logging.exception("تعذر إشعار الطرف الآخر بإنهاء المحادثة")
+
+        bot.answer_callback_query(call.id, "تم إنهاء المحادثة.")
+
+        try:
+            bot.edit_message_reply_markup(
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            pass
+
+        bot.send_message(
+            user_id,
+            "🔒 انتهت المحادثة.",
+            reply_markup=main_menu()
+        )
+        return
+
+    # تسجيل سائق
     if data == "register_driver":
         states[user_id] = {"step": "driver_name"}
 
@@ -279,7 +581,11 @@ def callbacks(call):
             reply_markup=types.ReplyKeyboardRemove()
         )
 
-    elif data == "request_ride":
+        bot.answer_callback_query(call.id)
+        return
+
+    # طلب مشوار
+    if data == "request_ride":
         states[user_id] = {"step": "pickup"}
 
         bot.send_message(
@@ -287,7 +593,11 @@ def callbacks(call):
             "📍 اكتب موقع الانطلاق:"
         )
 
-    elif data == "plans":
+        bot.answer_callback_query(call.id)
+        return
+
+    # الأسعار
+    if data == "plans":
         bot.send_message(
             user_id,
             "💳 أسعار الاشتراك:\n\n"
@@ -299,7 +609,11 @@ def callbacks(call):
             reply_markup=plans_menu()
         )
 
-    elif data == "my_status":
+        bot.answer_callback_query(call.id)
+        return
+
+    # حالة الاشتراك
+    if data == "my_status":
         conn = db_connect()
         row = conn.execute(
             "SELECT * FROM drivers WHERE user_id=?",
@@ -324,14 +638,26 @@ def callbacks(call):
                 f"نهاية الاشتراك: {paid}\n"
             )
 
-    elif data.startswith("plan_"):
-        months = int(data.split("_")[1])
+        bot.answer_callback_query(call.id)
+        return
+
+    # اختيار باقة
+    if data.startswith("plan_"):
+        try:
+            months = int(data.split("_")[1])
+        except (ValueError, IndexError):
+            bot.answer_callback_query(call.id, "اختيار غير صحيح.")
+            return
 
         amounts = {
             1: 30,
             2: 80,
             3: 150
         }
+
+        if months not in amounts:
+            bot.answer_callback_query(call.id, "الباقة غير صحيحة.")
+            return
 
         amount = amounts[months]
 
@@ -362,11 +688,16 @@ def callbacks(call):
             "بعد التحويل أرسل صورة الإيصال هنا."
         )
 
-    elif data.startswith("approve_") or data.startswith("reject_"):
+        bot.answer_callback_query(call.id)
+        return
+
+    # موافقة أو رفض الإيصال
+    if data.startswith("approve_") or data.startswith("reject_"):
         if user_id != ADMIN_ID:
             bot.answer_callback_query(
                 call.id,
-                "هذا الخيار للإدارة فقط."
+                "هذا الخيار للإدارة فقط.",
+                show_alert=True
             )
             return
 
@@ -437,11 +768,6 @@ def callbacks(call):
             )
 
             bot.answer_callback_query(call.id, "تمت الموافقة")
-            bot.edit_message_reply_markup(
-                call.message.chat.id,
-                call.message.message_id,
-                reply_markup=None
-            )
 
         else:
             cur.execute(
@@ -458,17 +784,152 @@ def callbacks(call):
             )
 
             bot.answer_callback_query(call.id, "تم الرفض")
+
+        try:
             bot.edit_message_reply_markup(
                 call.message.chat.id,
                 call.message.message_id,
                 reply_markup=None
             )
+        except Exception:
+            pass
+
+        return
 
     bot.answer_callback_query(call.id)
 
 
 # =========================
-# استقبال النصوص
+# استقبال رسائل المحادثات
+# =========================
+
+def is_selected_chat(message):
+    if message.chat.type != "private":
+        return False
+
+    if message.content_type == "text":
+        if message.text and message.text.startswith("/"):
+            return False
+
+    state = states.get(message.from_user.id, {})
+    return state.get("step") == "chat"
+
+
+@bot.message_handler(
+    content_types=[
+        "text",
+        "photo",
+        "video",
+        "document",
+        "audio",
+        "voice",
+        "sticker",
+        "location",
+        "contact",
+        "animation",
+        "video_note"
+    ],
+    func=is_selected_chat
+)
+def relay_chat_message(message):
+    user_id = message.from_user.id
+    state = states.get(user_id, {})
+    contact_id = state.get("contact_id")
+
+    contact = get_contact(contact_id)
+
+    if not contact or not contact["active"]:
+        states.pop(user_id, None)
+        bot.send_message(
+            user_id,
+            "🔒 هذه المحادثة منتهية أو غير متاحة."
+        )
+        return
+
+    if not driver_can_use_contact(user_id, contact):
+        conn = db_connect()
+        conn.execute(
+            "UPDATE ride_contacts SET active=0 WHERE id=?",
+            (contact_id,)
+        )
+        conn.commit()
+        conn.close()
+
+        states.pop(user_id, None)
+
+        bot.send_message(
+            user_id,
+            "❌ انتهى اشتراك السائق أو لم يعد فعالاً.\n"
+            "لا يمكن متابعة المحادثة قبل تجديد الاشتراك."
+        )
+
+        other_id = (
+            contact["passenger_id"]
+            if user_id == contact["driver_id"]
+            else contact["driver_id"]
+        )
+
+        try:
+            bot.send_message(
+                other_id,
+                "🔒 تم إيقاف المحادثة بسبب انتهاء صلاحية السائق."
+            )
+        except Exception:
+            pass
+
+        return
+
+    # نسمح بالنصوص فقط حتى لا يتم تبادل أرقام الجوال
+    # أو بطاقات الاتصال أو وسائط تحمل بيانات شخصية.
+    if message.content_type != "text":
+        bot.send_message(
+            user_id,
+            "⚠️ المحادثة النصية فقط حالياً.\n"
+            "لا ترسل جهات اتصال أو صوراً أو ملفات."
+        )
+        return
+
+    if not message.text.strip():
+        return
+
+    target_id = (
+        contact["passenger_id"]
+        if user_id == contact["driver_id"]
+        else contact["driver_id"]
+    )
+
+    sender_label = (
+        "🚗 رسالة من السائق:"
+        if user_id == contact["driver_id"]
+        else "👤 رسالة من العميل:"
+    )
+
+    safe_text = redact_phone_numbers(message.text)
+
+    try:
+        bot.send_message(
+            target_id,
+            sender_label + "\n\n" + safe_text,
+            reply_markup=chat_button(contact_id)
+        )
+
+        bot.send_message(
+            user_id,
+            "✅ تم إرسال رسالتك.",
+            reply_markup=chat_button(contact_id)
+        )
+
+    except Exception:
+        logging.exception("فشل إرسال رسالة المحادثة")
+
+        bot.send_message(
+            user_id,
+            "⚠️ تعذر إرسال الرسالة للطرف الآخر."
+        )
+
+
+# =========================
+# استقبال النصوص العادية
 # =========================
 
 @bot.message_handler(
@@ -548,26 +1009,42 @@ def handle_contact(message):
     if state.get("step") == "driver_phone":
         name = state.get("name", message.from_user.first_name)
 
-        trial_until = (
-            datetime.now() + timedelta(days=5)
-        ).isoformat()
-
         conn = db_connect()
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO drivers
-            (user_id, name, phone, trial_until, paid_until)
-            VALUES (
-                ?, ?, ?,
-                ?,
-                COALESCE(
-                    (SELECT paid_until FROM drivers WHERE user_id=?),
-                    ''
-                )
-            )
-            """,
-            (user_id, name, phone, trial_until, user_id)
+
+        existing = conn.execute(
+            "SELECT * FROM drivers WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+
+        trial_until = (
+            existing["trial_until"]
+            if existing and existing["trial_until"]
+            else (datetime.now() + timedelta(days=5)).isoformat()
         )
+
+        paid_until = (
+            existing["paid_until"]
+            if existing and existing["paid_until"]
+            else None
+        )
+
+        conn.execute("""
+            INSERT INTO drivers
+            (user_id, name, phone, trial_until, paid_until)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                name=excluded.name,
+                phone=excluded.phone,
+                trial_until=COALESCE(drivers.trial_until, excluded.trial_until),
+                paid_until=drivers.paid_until
+        """, (
+            user_id,
+            name,
+            phone,
+            trial_until,
+            paid_until
+        ))
+
         conn.commit()
         conn.close()
 
@@ -628,15 +1105,25 @@ def finish_ride(message, pickup, destination, phone):
         message.from_user.first_name or "راكب"
     )
 
-    ride_text = (
-        "🚗 طلب مشوار جديد - مشاوير مكة\n\n"
-        f"📍 الانطلاق: {pickup}\n"
-        f"🏁 الوجهة: {destination}\n"
-        f"📱 رقم التواصل: {phone}\n"
-        f"👤 صاحب الطلب: {passenger_name}\n"
-    )
-
     conn = db_connect()
+
+    cur = conn.cursor()
+
+    cur.execute("""
+        INSERT INTO rides
+        (passenger_id, passenger_name, phone, pickup, destination,
+         status, created_at)
+        VALUES (?, ?, ?, ?, ?, 'open', ?)
+    """, (
+        user_id,
+        passenger_name,
+        phone,
+        pickup,
+        destination,
+        datetime.now().isoformat()
+    ))
+
+    ride_id = cur.lastrowid
 
     groups = conn.execute(
         "SELECT chat_id, title FROM groups"
@@ -646,34 +1133,48 @@ def finish_ride(message, pickup, destination, phone):
         "SELECT user_id FROM drivers"
     ).fetchall()
 
+    conn.commit()
     conn.close()
+
+    # رقم الطلب فقط، بدون رقم جوال العميل
+    ride_text = (
+        "🚗 طلب مشوار جديد - مشاوير مكة\n\n"
+        f"🔢 رقم الطلب: {ride_id}\n"
+        f"📍 الانطلاق: {pickup}\n"
+        f"🏁 الوجهة: {destination}\n"
+        f"👤 صاحب الطلب: {passenger_name}\n\n"
+        "للتواصل مع العميل اضغط الزر بالأسفل."
+    )
+
+    markup = types.InlineKeyboardMarkup()
+
+    markup.add(
+        types.InlineKeyboardButton(
+            "👤 دخول للعميل",
+            callback_data=f"contact_ride_{ride_id}"
+        )
+    )
 
     group_sent = 0
     group_failed = 0
     driver_sent = 0
     driver_failed = 0
 
-    # إرسال الطلب إلى القروبات المسجلة
+    # إرسال الطلب إلى القروبات
     for group in groups:
         try:
             bot.send_message(
                 group["chat_id"],
-                ride_text
+                ride_text,
+                reply_markup=markup
             )
             group_sent += 1
 
-            logging.info(
-                "نجح إرسال الطلب إلى القروب %s",
-                group["chat_id"]
-            )
-
-        except Exception as error:
+        except Exception:
             group_failed += 1
-
             logging.exception(
-                "فشل إرسال الطلب إلى القروب %s: %s",
-                group["chat_id"],
-                error
+                "فشل إرسال الطلب إلى القروب %s",
+                group["chat_id"]
             )
 
     # إرسال الطلب للسائقين النشطين
@@ -689,7 +1190,8 @@ def finish_ride(message, pickup, destination, phone):
         try:
             bot.send_message(
                 driver_id,
-                ride_text
+                ride_text,
+                reply_markup=markup
             )
             driver_sent += 1
 
@@ -706,22 +1208,24 @@ def finish_ride(message, pickup, destination, phone):
         bot.send_message(
             user_id,
             "✅ تم استلام طلبك وإرساله.\n"
-            "سيتم التواصل معك من أحد السائقين."
+            "سيتمكن السائقون النشطون من التواصل معك عن طريق البوت."
         )
     else:
         bot.send_message(
             user_id,
-            "⚠️ تم استلام طلبك، لكن تعذر إرساله حاليًا.\n"
-            "يرجى المحاولة لاحقًا أو التواصل مع الإدارة."
+            "⚠️ تم استلام طلبك، لكن تعذر إرساله حالياً.\n"
+            "يرجى المحاولة لاحقاً أو التواصل مع الإدارة."
         )
 
-    # تقرير للإدارة
+    # تقرير الإدارة فقط يحتوي على رقم العميل
     try:
         bot.send_message(
             ADMIN_ID,
             "📊 تقرير طلب مشوار جديد:\n\n"
+            f"رقم الطلب: {ride_id}\n"
             f"الراكب: {passenger_name}\n"
             f"رقم المستخدم: {user_id}\n"
+            f"رقم الجوال: {phone}\n"
             f"الانطلاق: {pickup}\n"
             f"الوجهة: {destination}\n\n"
             f"القروبات المسجلة: {len(groups)}\n"
@@ -877,7 +1381,6 @@ def monitor_group(message):
                 header
             )
 
-        # نسخ الوسائط إلى الإدارة
         if message.content_type != "text":
             bot.copy_message(
                 ADMIN_ID,
@@ -900,6 +1403,7 @@ def home():
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
+
     app.run(
         host="0.0.0.0",
         port=port,
